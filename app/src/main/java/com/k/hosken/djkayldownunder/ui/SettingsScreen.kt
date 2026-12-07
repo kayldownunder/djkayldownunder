@@ -389,7 +389,38 @@ private fun SettingsBlockButton(
                 modifier = fillWidth
             )
         }
+        "share_log" -> {
+            val context = LocalContext.current
+            SettingsShortcutRow(
+                icon = block.icon,
+                label = block.label,
+                onClick = { sharePlaybackLog(context) },
+                onLongClick = onLongClick,
+                modifier = fillWidth
+            )
+        }
     }
+}
+
+/**
+ * Sends the playback log (7 Dec) through the phone's share menu - email, Drive, Messages - so
+ * when the music stops in the car Kayl can pass the log on and the cause can be read from it.
+ */
+private fun sharePlaybackLog(context: android.content.Context) {
+    val files = com.k.hosken.djkayldownunder.playback.PlaybackLog.files(context)
+    if (files.isEmpty()) {
+        android.widget.Toast.makeText(context, "No playback log yet - play some music first", android.widget.Toast.LENGTH_LONG).show()
+        return
+    }
+    val authority = "${context.packageName}.fileprovider"
+    val uris = ArrayList(files.map { androidx.core.content.FileProvider.getUriForFile(context, authority, it) })
+    val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        type = "text/plain"
+        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        putExtra(Intent.EXTRA_SUBJECT, "DJ KaylDownUnder playback log")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(send, "Share playback log"))
 }
 
 /**

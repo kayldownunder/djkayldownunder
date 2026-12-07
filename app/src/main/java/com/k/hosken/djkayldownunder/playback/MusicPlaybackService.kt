@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -18,8 +20,15 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaLibraryService.LibraryParams
+import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionResult
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.k.hosken.djkayldownunder.data.AudioNormalizationRepository
 
 // TEMPORARY DEBUG LOGGING TAG - see the matching one in PlayerViewModel. Chasing a
@@ -38,10 +47,18 @@ private fun isBluetoothOutput(device: AudioDeviceInfo): Boolean {
     return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
 }
 
-@UnstableApi
-class MusicPlaybackService : MediaSessionService() {
+// Stop skipping after this many files in a row fail to play.
+private const val MAX_ERROR_SKIPS = 20
 
-    private var mediaSession: MediaSession? = null
+// Library ids shown to Android Auto (see libraryCallback).
+private const val ROOT_ID = "root"
+private const val QUEUE_ID = "queue"
+private const val QUEUE_ITEM_PREFIX = "queue:"
+
+@UnstableApi
+class MusicPlaybackService : MediaLibraryService() {
+
+    private var mediaSession: MediaLibrarySession? = null
     private val normalizationProcessor = AudioNormalizationProcessor()
     private lateinit var normalizationRepository: AudioNormalizationRepository
     private var normalizationListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -92,6 +109,7 @@ class MusicPlaybackService : MediaSessionService() {
             it.log("Volume normalization enabled=${normalizationProcessor.enabled}")
         }
 
+        var consecutiveErrors = 0
         var lastPauseElapsedRealtime = 0L
         var resumeOnBluetoothReconnect = false
         player.addListener(object : Player.Listener {
@@ -103,6 +121,20 @@ class MusicPlaybackService : MediaSessionService() {
                         "playbackState=${player.playbackState}",
                     error
                 )
+                // A file that won't load (moved, renamed, deleted) used to stop the music for good
+                // while driving (7 Dec). Skip it and carry on, here in the service so it works with
+                // the app's screen closed. Capped so a folder of bad files can't loop forever.
+                if (player.hasNextMediaItem() && consecutiveErrors < MAX_ERROR_SKIPS) {
+                    consecutiveErrors++
+                    diagnostics?.log("Skipping a track that failed to play (${error.errorCodeName})")
+                    player.seekToNextMediaItem()
+                    player.prepare()
+                    player.play()
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) consecutiveErrors = 0
             }
 
             // The app has no repeat button, but Bluetooth head units (the Ford Ranger, 22 Oct 2026)
@@ -147,10 +179,134 @@ class MusicPlaybackService : MediaSessionService() {
         manager.registerAudioDeviceCallback(deviceCallback, null)
         audioDeviceCallback = deviceCallback
 
-        mediaSession = MediaSession.Builder(this, player).build()
+        mediaSession = MediaLibrarySession.Builder(this, player, libraryCallback).build()
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+    /**
+     * Lets the car's own screen (Android Auto) and other controllers see and drive the player
+     * (7 Dec: Kayl couldn't use his car's touch screen to skip or pause). Android Auto only lists
+     * music apps that offer a browsable library, so this offers one folder: "Now playing", the
+     * songs in the current queue. Tapping one jumps to it.
+     */
+    private val libraryCallback = object : MediaLibrarySession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            // Shows in playback_diagnostics.log whether the car ever reached the app.
+            diagnostics?.log("Controller connected: ${controller.packageName}")
+            return super.onConnect(session, controller)
+        }
+
+        override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            diagnostics?.log("Controller disconnected: ${controller.packageName}")
+        }
+
+        // Every play/pause/skip from any controller (car screen, steering wheel, lock screen,
+        // the app) - shows whether the car's touches ever reach the app.
+        override fun onPlayerCommandRequest(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            playerCommand: Int
+        ): Int {
+            if (controller.packageName != packageName) {
+                diagnostics?.log("Button from ${controller.packageName}: ${commandName(playerCommand)}")
+            }
+            return SessionResult.RESULT_SUCCESS
+        }
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<MediaItem>> =
+            Futures.immediateFuture(LibraryResult.ofItem(folderItem(ROOT_ID, "DJ KaylDownUnder"), params))
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val items = when (parentId) {
+                ROOT_ID -> listOf(folderItem(QUEUE_ID, "Now playing"))
+                QUEUE_ID -> queueItems()
+                else -> emptyList()
+            }
+            val from = (page * pageSize).coerceAtMost(items.size)
+            val to = (from + pageSize).coerceAtMost(items.size)
+            return Futures.immediateFuture(LibraryResult.ofItemList(items.subList(from, to), params))
+        }
+
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            // A song tapped on the car's screen: keep the queue, just jump to that song.
+            val tapped = mediaItems.singleOrNull()?.mediaId?.removePrefix(QUEUE_ITEM_PREFIX)
+                ?.takeIf { mediaItems.single().mediaId.startsWith(QUEUE_ITEM_PREFIX) }
+                ?.toIntOrNull()
+            val player = mediaSession.player
+            if (tapped != null && tapped < player.mediaItemCount) {
+                val current = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
+                return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(current, tapped, 0L))
+            }
+            // The app's own screen sends real files - play them as they are.
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex, startPositionMs)
+            )
+        }
+    }
+
+    private fun commandName(command: Int) = when (command) {
+        Player.COMMAND_PLAY_PAUSE -> "play/pause"
+        Player.COMMAND_STOP -> "stop"
+        Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> "next"
+        Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> "previous"
+        Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> "seek"
+        Player.COMMAND_SET_REPEAT_MODE -> "repeat"
+        Player.COMMAND_SET_SHUFFLE_MODE -> "shuffle"
+        Player.COMMAND_SET_MEDIA_ITEM -> "play a song"
+        Player.COMMAND_PREPARE -> "prepare"
+        else -> "command $command"
+    }
+
+    private fun folderItem(id: String, title: String): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                    .build()
+            )
+            .build()
+
+    private fun queueItems(): List<MediaItem> {
+        val player = mediaSession?.player ?: return emptyList()
+        return (0 until player.mediaItemCount).map { index ->
+            val item = player.getMediaItemAt(index)
+            MediaItem.Builder()
+                .setMediaId("$QUEUE_ITEM_PREFIX$index")
+                .setMediaMetadata(
+                    item.mediaMetadata.buildUpon()
+                        .setIsBrowsable(false)
+                        .setIsPlayable(true)
+                        .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                        .build()
+                )
+                .build()
+        }
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         Log.d(TAG, "onGetSession requested by ${controllerInfo.packageName}, returning session=${mediaSession != null}")
         return mediaSession
     }

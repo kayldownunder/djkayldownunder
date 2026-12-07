@@ -47,11 +47,15 @@ private const val DRIFT_THRESHOLD_MS = 250L
 private const val LATE_TICK_THRESHOLD_MS = 500L
 private const val SNAPSHOT_EVERY_TICKS = 60
 
-/** Appends timestamped lines to a size-capped two-file rolling log, off the caller's thread. */
-private class DiagnosticsLogFile(context: Context) {
-    private val dir: File = context.getExternalFilesDir(null) ?: context.filesDir
-    private val current = File(dir, "playback_diagnostics.log")
-    private val previous = File(dir, "playback_diagnostics.1.log")
+/**
+ * The playback log file, shared by the whole app (7 Dec): the service, the player screen and
+ * the phone/Bluetooth events all write here, so one file tells the story of a stop. Kayl sends
+ * it with Settings > Share playback log. Size-capped two-file rolling log, written off the
+ * caller's thread.
+ */
+object PlaybackLog {
+    private var current: File? = null
+    private var previous: File? = null
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "DJKaylDiagLog").apply { isDaemon = true }
     }
@@ -59,25 +63,38 @@ private class DiagnosticsLogFile(context: Context) {
     // Only ever touched from the executor thread, so no synchronisation needed.
     private val timestampFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
+    @Synchronized
+    fun init(context: Context) {
+        if (current != null) return
+        val dir: File = context.applicationContext.getExternalFilesDir(null) ?: context.applicationContext.filesDir
+        current = File(dir, "playback_diagnostics.log")
+        previous = File(dir, "playback_diagnostics.1.log")
+    }
+
+    /** Both log files (older first) that exist, for sharing. */
+    fun files(context: Context): List<File> {
+        init(context)
+        return listOfNotNull(previous, current).filter { it.isFile && it.length() > 0 }
+    }
+
     fun log(message: String) {
         val nowMs = System.currentTimeMillis()
         Log.d(TAG, message)
         try {
             executor.execute { append(nowMs, message) }
         } catch (_: RejectedExecutionException) {
-            // Already closed - late line during service teardown, nothing to do.
+            // Shut down - nothing to do.
         }
     }
 
-    fun close() = executor.shutdown()
-
     private fun append(timeMs: Long, message: String) {
+        val cur = current ?: return
         runCatching {
-            if (current.length() > MAX_LOG_BYTES) {
-                previous.delete()
-                current.renameTo(previous)
+            if (cur.length() > MAX_LOG_BYTES) {
+                previous?.delete()
+                cur.renameTo(previous!!)
             }
-            current.appendText("${timestampFormat.format(Date(timeMs))}  $message\n")
+            cur.appendText("${timestampFormat.format(Date(timeMs))}  $message\n")
         }
     }
 }
@@ -91,7 +108,7 @@ private class DiagnosticsLogFile(context: Context) {
 @UnstableApi
 class PlaybackDiagnostics(private val context: Context, private val player: ExoPlayer) {
 
-    private val logFile = DiagnosticsLogFile(context)
+    private val logFile = PlaybackLog.also { it.init(context) }
     private val handler = Handler(player.applicationLooper)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -115,6 +132,7 @@ class PlaybackDiagnostics(private val context: Context, private val player: ExoP
         player.addAnalyticsListener(analyticsListener)
         audioManager.registerAudioDeviceCallback(deviceCallback, handler)
         handler.postDelayed(tick, TICK_MS)
+        registerPhoneReceiver()
         snapshot("start")
     }
 
@@ -122,8 +140,39 @@ class PlaybackDiagnostics(private val context: Context, private val player: ExoP
         handler.removeCallbacks(tick)
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         player.removeAnalyticsListener(analyticsListener)
+        runCatching { context.unregisterReceiver(phoneReceiver) }
         logFile.log("==== diagnostics stop (service destroyed) ====")
-        logFile.close()
+    }
+
+    // Phone locked/unlocked, Bluetooth on/off and devices connecting - Kayl's music stops
+    // "when I lock the phone" or after the car connects a few times (7 Dec).
+    private val phoneReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: android.content.Intent) {
+            val what = when (intent.action) {
+                android.content.Intent.ACTION_SCREEN_OFF -> "PHONE SCREEN OFF (locked)"
+                android.content.Intent.ACTION_SCREEN_ON -> "PHONE SCREEN ON"
+                android.content.Intent.ACTION_USER_PRESENT -> "PHONE UNLOCKED"
+                android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED ->
+                    "BLUETOOTH state=" + intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1)
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> "AUDIO BECOMING NOISY (output unplugged/disconnected - player pauses)"
+                else -> intent.action ?: "?"
+            }
+            logFile.log("$what playing=${player.isPlaying} state=${stateName(player.playbackState)} track=${trackTitle()}")
+        }
+    }
+
+    private fun registerPhoneReceiver() {
+        val filter = android.content.IntentFilter().apply {
+            addAction(android.content.Intent.ACTION_SCREEN_OFF)
+            addAction(android.content.Intent.ACTION_SCREEN_ON)
+            addAction(android.content.Intent.ACTION_USER_PRESENT)
+            addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        }
+        // System broadcasts only; not exported to other apps.
+        androidx.core.content.ContextCompat.registerReceiver(
+            context, phoneReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     private val tick = object : Runnable {

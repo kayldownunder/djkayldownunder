@@ -2,6 +2,7 @@ package com.k.hosken.djkayldownunder.ui
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
@@ -27,7 +28,8 @@ val ALL_SETTINGS_BLOCKS: List<SettingsBlockDef> = listOf(
     SettingsBlockDef("dock_visibility", "Dock Bar Settings", Icons.Default.Apps),
     SettingsBlockDef("skip_review", "Review Skipped Songs", Icons.Default.History),
     SettingsBlockDef("shortcut_button_color", "Shortcut Button Color Selection", Icons.Default.Palette),
-    SettingsBlockDef("audio_normalization", "Audio Normalisation", Icons.Default.GraphicEq)
+    SettingsBlockDef("audio_normalization", "Audio Normalisation", Icons.Default.GraphicEq),
+    SettingsBlockDef("share_log", "Share Playback Log", Icons.Default.BugReport)
 )
 
 val DEFAULT_SETTINGS_ORDER: List<String> = ALL_SETTINGS_BLOCKS.map { it.id }

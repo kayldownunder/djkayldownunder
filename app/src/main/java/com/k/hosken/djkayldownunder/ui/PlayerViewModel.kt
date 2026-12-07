@@ -17,6 +17,7 @@ import com.k.hosken.djkayldownunder.data.Playlist
 import com.k.hosken.djkayldownunder.data.SkipListRepository
 import com.k.hosken.djkayldownunder.data.Track
 import com.k.hosken.djkayldownunder.playback.MusicPlaybackService
+import com.k.hosken.djkayldownunder.playback.PlaybackLog
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,10 @@ import kotlinx.coroutines.launch
 private const val TAG = "DJKaylResume"
 private const val PLAYER_PREFS = "djkayl_player_preferences"
 private const val SHUFFLE_ALL_ACTIVE_KEY = "shuffle_all_active"
+
+// Songs per random "shuffle all" queue (about 30+ hours of music). When it runs out a fresh
+// one is drawn. Capped so a huge library isn't all sent to the player at once.
+private const val SHUFFLE_ALL_QUEUE_SIZE = 500
 
 data class PlayerUiState(
     val currentTrack: Track? = null,
@@ -50,12 +55,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var currentFolderUri: String? = null
     private var currentPlaylist: Playlist? = null
 
-    // "Random Shuffle All Albums" mode state: the full library to pick from, and the actual
-    // sequence of tracks played while the mode has been on (not a pre-shuffled queue - each
-    // Next/auto-advance picks fresh) so Previous can walk back through real playback history.
+    // "Random Shuffle All Albums" mode: the full library its random queue is drawn from.
     private var shuffleAllPool: List<Playlist> = emptyList()
-    private var shuffleHistory: MutableList<Pair<Track, String>> = mutableListOf()
-    private var shuffleHistoryPos: Int = -1
 
     private val playbackStateRepository = PlaybackStateRepository(application)
     private val skipListRepository = SkipListRepository(application)
@@ -70,6 +71,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val context = getApplication<Application>()
+        PlaybackLog.init(context)
         val sessionToken = SessionToken(context, ComponentName(context, MusicPlaybackService::class.java))
         val controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
         controllerFuture.addListener({
@@ -84,6 +86,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 syncStateFromController()
             } catch (e: Exception) {
                 Log.e(TAG, "MediaController failed to connect - playback will silently do nothing until this succeeds", e)
+                PlaybackLog.log("APP could not connect to the player: $e")
             }
         }, MoreExecutors.directExecutor())
         observePosition()
@@ -128,12 +131,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     else -> "UNKNOWN($playbackState)"
                 }
                 Log.d(TAG, "onPlaybackStateChanged state=$stateName currentTrack=${_uiState.value.currentTrack?.displayName}")
-                // "Random Shuffle All Albums": a track ending naturally (queue is always just
-                // the one track while this mode is active, so ending means STATE_ENDED, not
-                // an automatic transition to a next queued item) picks another random track,
-                // same as pressing Next.
+                // "Random Shuffle All Albums" got through its whole random list - load a fresh one.
                 if (playbackState == Player.STATE_ENDED && _uiState.value.isShuffleAllActive) {
-                    playRandomTrackFromPool(pushHistory = true)
+                    loadShuffleAllQueue(keepCurrent = false)
                 }
             }
 
@@ -144,15 +144,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             // from a normal pause. Logged with full detail so a captured logcat pinpoints
             // exactly which track/error caused it.
             //
-            // While "Random Shuffle All Albums" is active this is also the most likely cause of
-            // the mode appearing to "just stop" after a while: it plays one random track at a
-            // time from the *entire* library, so the odds of eventually landing on a file that
-            // was since moved/renamed/deleted (and therefore fails to load) climb the longer
-            // it runs. Previously that error only got logged and playback stalled there for
-            // good, with no track loaded and nothing left to advance it - since the STATE_ENDED
-            // handler above only fires for a track that finishes normally, never for one that
-            // errors out. Skip to another random track the same way a natural end-of-track
-            // does, so one bad file doesn't kill the whole session.
+            // Skipping past a file that won't load (moved/renamed/deleted) is done by
+            // MusicPlaybackService itself (7 Dec), so it also happens with the app closed.
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e(
                     TAG,
@@ -164,10 +157,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         "playbackState=${controller?.playbackState}",
                     error
                 )
-                if (_uiState.value.isShuffleAllActive) {
-                    Log.d(TAG, "onPlayerError during shuffle-all - skipping to another random track")
-                    playRandomTrackFromPool(pushHistory = true)
-                }
             }
         })
     }
@@ -387,16 +376,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             restoreQueueForCurrentTrack()
             return
         }
-
-        val current = _uiState.value.currentTrack
-        if (current != null) {
-            shuffleHistory = mutableListOf(current to currentFolderUri.orEmpty())
-            shuffleHistoryPos = 0
-        } else {
-            shuffleHistory = mutableListOf()
-            shuffleHistoryPos = -1
-            playRandomTrackFromPool(pushHistory = true)
-        }
+        loadShuffleAllQueue(keepCurrent = true)
     }
 
     /**
@@ -413,17 +393,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         // If Android recreated both the playback service and the ViewModel, there may be no
         // current item left to continue. Start a new random item once the library is restored.
         if (_uiState.value.currentTrack == null && controller?.mediaItemCount == 0) {
-            playRandomTrackFromPool(pushHistory = true)
+            loadShuffleAllQueue(keepCurrent = false)
         }
     }
 
     /**
-     * Turning "Random Shuffle All Albums" off needs to undo what [playSingleTrack] did to the
-     * controller/state while it was active: every track change while that mode is on loads
-     * the controller with just that one track (see playSingleTrack), collapsing the real
-     * queue/fullTrackList down to a single item. Left alone, that breaks end-of-track
-     * auto-advance, Next/Previous (nothing else queued to seek to), and the swipe-up
-     * playlist sheet (only shows the one track) for the rest of playback. Reloads the actual
+     * Turning "Random Shuffle All Albums" off needs to undo what [loadShuffleAllQueue] did:
+     * the queue is a random mix from every album, not this track's own album. Reloads the actual
      * playlist the current track belongs to (from [shuffleAllPool]) around the current
      * position so normal queue navigation resumes. No-op if the current track wasn't loaded
      * via shuffle-all in the first place (currentPlaylist already set - queue is intact).
@@ -467,15 +443,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Picks a random track from every album in [shuffleAllPool] (skipped tracks excluded
-     * per their own folder's skip list, same as a normal playPlaylist) and plays it -
-     * avoiding an immediate repeat of the current track when there's more than one
-     * candidate. Used by Next and by natural end-of-track while shuffle-all is active. When
-     * [pushHistory] is true the pick is appended to [shuffleHistory], discarding any
-     * "forward" entries past the current position first (mirrors normal back/forward-stack
-     * behavior after a Previous).
+     * "Random Shuffle All Albums": loads a real random queue drawn from every album in
+     * [shuffleAllPool] (skipped tracks excluded per their own folder's skip list).
+     *
+     * Until 7 Dec this mode loaded ONE track at a time and this ViewModel picked the next one.
+     * Two faults in Kayl's car came from that: the music stopped at the end of a song whenever
+     * the app's screen had been closed (no ViewModel left to pick the next track), and the car's
+     * own Next/Previous buttons did nothing (the player had no next item to skip to). With a
+     * full queue the player itself moves on, and any controller - the car, the lock screen,
+     * a Bluetooth button - can skip and go back.
+     *
+     * [keepCurrent] keeps the track that is playing now at the front, without interrupting it.
      */
-    private fun playRandomTrackFromPool(pushHistory: Boolean) {
+    private fun loadShuffleAllQueue(keepCurrent: Boolean) {
         val pool = shuffleAllPool.flatMap { playlist ->
             val folderUriStr = playlist.folderUri.toString()
             playlist.tracks
@@ -483,26 +463,52 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 .map { it to folderUriStr }
         }
         if (pool.isEmpty()) return
+        PlaybackLog.log("APP shuffle all: loading a random list (library ${pool.size} songs, keepCurrent=$keepCurrent)")
 
-        val currentUri = _uiState.value.currentTrack?.uri
-        val candidates = if (pool.size > 1) pool.filterNot { it.first.uri == currentUri } else pool
-        val (track, folderUriStr) = candidates.random()
+        val current = _uiState.value.currentTrack
+        val c = controller
+        val keep = keepCurrent && current != null && c != null && c.mediaItemCount > 0
+        val picks = pool
+            .filterNot { it.first.uri == current?.uri }
+            .shuffled()
+            .take(SHUFFLE_ALL_QUEUE_SIZE)
+            .ifEmpty { pool }
 
-        if (pushHistory) {
-            while (shuffleHistory.size > shuffleHistoryPos + 1) shuffleHistory.removeAt(shuffleHistory.lastIndex)
-            shuffleHistory.add(track to folderUriStr)
-            shuffleHistoryPos = shuffleHistory.lastIndex
+        currentPlaylist = null
+        if (keep) {
+            // Leave the playing track where it is and swap everything around it for the random
+            // list, so the music doesn't stop or restart.
+            val index = c!!.currentMediaItemIndex
+            if (index + 1 < c.mediaItemCount) c.removeMediaItems(index + 1, c.mediaItemCount)
+            if (index > 0) c.removeMediaItems(0, index)
+            c.addMediaItems(picks.map { (track, folder) -> mediaItemFor(track, folder) })
+            currentQueue = listOf(current!!) + picks.map { it.first }
+            _uiState.value = _uiState.value.copy(
+                queue = currentQueue,
+                fullTrackList = currentQueue,
+                currentIndex = 0
+            )
+            return
         }
-        playSingleTrack(track, folderUriStr)
+
+        currentQueue = picks.map { it.first }
+        currentFolderUri = picks.first().second
+        c?.apply {
+            setMediaItems(picks.map { (track, folder) -> mediaItemFor(track, folder) }, 0, 0L)
+            prepare()
+            play()
+        }
+        _uiState.value = _uiState.value.copy(
+            queue = currentQueue,
+            fullTrackList = currentQueue,
+            currentTrack = currentQueue.first(),
+            currentIndex = 0,
+            currentPlaylistFolderUri = currentFolderUri
+        )
     }
 
-    /** Loads and plays a single track outside of any playlist context - used by shuffle-all. */
-    private fun playSingleTrack(track: Track, folderUriStr: String) {
-        currentPlaylist = null
-        currentFolderUri = folderUriStr
-        currentQueue = listOf(track)
-
-        val mediaItem = MediaItem.Builder()
+    private fun mediaItemFor(track: Track, folderUriStr: String): MediaItem =
+        MediaItem.Builder()
             .setUri(track.uri)
             .setMediaId(folderUriStr)
             .setMediaMetadata(
@@ -511,19 +517,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     .build()
             )
             .build()
-        controller?.apply {
-            setMediaItems(listOf(mediaItem), 0, 0L)
-            prepare()
-            play()
-        }
-        _uiState.value = _uiState.value.copy(
-            queue = listOf(track),
-            fullTrackList = listOf(track),
-            currentTrack = track,
-            currentIndex = 0,
-            currentPlaylistFolderUri = folderUriStr
-        )
-    }
 
     fun togglePlayPause() {
         controller?.let { c ->
@@ -539,34 +532,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /**
-     * While "Random Shuffle All Albums" is active, picks a fresh random track from every
-     * album instead of stepping to the next item in whatever queue happens to be loaded.
-     */
+    // Shuffle-all is a real queue now (see loadShuffleAllQueue), so Next/Previous walk it the
+    // same way the car's buttons do.
     fun skipNext() {
-        if (_uiState.value.isShuffleAllActive) {
-            playRandomTrackFromPool(pushHistory = true)
-        } else {
-            controller?.seekToNextMediaItem()
-        }
+        controller?.seekToNextMediaItem()
     }
 
-    /**
-     * While "Random Shuffle All Albums" is active, walks backward through the tracks it has
-     * actually played (via [shuffleHistory]) so Previous returns to what was just heard,
-     * rather than picking another random one; a no-op once there's nothing earlier to go
-     * back to. Otherwise defers to the controller's own queue navigation as normal.
-     */
     fun skipPrevious() {
-        if (_uiState.value.isShuffleAllActive) {
-            if (shuffleHistoryPos > 0) {
-                shuffleHistoryPos--
-                val (track, folderUriStr) = shuffleHistory[shuffleHistoryPos]
-                playSingleTrack(track, folderUriStr)
-            }
-        } else {
-            controller?.seekToPreviousMediaItem()
-        }
+        controller?.seekToPreviousMediaItem()
     }
 
     fun seekTo(positionMs: Long) = controller?.seekTo(positionMs)
@@ -646,6 +619,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        PlaybackLog.log("APP screen closed (player screen gone; music carries on in the service)")
         saveProgress()
         controller?.release()
         controller = null

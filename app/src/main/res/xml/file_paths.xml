@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The playback log folder, shared from Settings > Share playback log (7 Dec). -->
+<paths>
+    <external-files-path name="logs" path="." />
+    <files-path name="logs_internal" path="." />
+</paths>
