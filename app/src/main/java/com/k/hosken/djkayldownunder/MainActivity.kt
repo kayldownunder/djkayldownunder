@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.k.hosken.djkayldownunder.navigation.AppNavHost
+import com.k.hosken.djkayldownunder.playback.EXTRA_OPEN_SPEAKER_LIST
+import com.k.hosken.djkayldownunder.playback.openSpeakerList
 import com.k.hosken.djkayldownunder.ui.FontPreferencesViewModel
 import com.k.hosken.djkayldownunder.ui.theme.DJKaylTheme
 
@@ -48,6 +50,10 @@ class MainActivity : ComponentActivity() {
         // its default - confirmed via on-device logcat investigation of exactly this symptom.
         requestBatteryOptimizationExemptionIfNeeded()
 
+        // "Nearby devices": lets the "Playing on" button name the Bluetooth speaker (9 Dec 2026).
+        requestBluetoothPermissionIfNeeded()
+        openSpeakerListIfAsked(intent)
+
         setContent {
             val fontPreferencesViewModel: FontPreferencesViewModel = viewModel()
             val fontPrefs by fontPreferencesViewModel.fontPrefs.collectAsState()
@@ -69,6 +75,31 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openSpeakerListIfAsked(intent)
+    }
+
+    // The "Music moved to ..." notification's button (9 Dec 2026, see SpeakerChangeNotice).
+    private fun openSpeakerListIfAsked(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SPEAKER_LIST, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_SPEAKER_LIST)
+            openSpeakerList(this)
+        }
+    }
+
+    private val bluetoothPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* If denied, the phone chooses the speaker as before. */ }
+
+    private fun requestBluetoothPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val granted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
     }
 
     private fun requestBatteryOptimizationExemptionIfNeeded() {

@@ -65,6 +65,7 @@ class MusicPlaybackService : MediaLibraryService() {
     private var audioManager: AudioManager? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var diagnostics: PlaybackDiagnostics? = null
+    private var speakerNotice: SpeakerChangeNotice? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -154,10 +155,14 @@ class MusicPlaybackService : MediaLibraryService() {
             }
         })
 
+        speakerNotice = SpeakerChangeNotice(this) { diagnostics?.log(it) }
         val manager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         audioManager = manager
         val deviceCallback = object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                removedDevices.firstOrNull(::isBluetoothOutput)?.let {
+                    speakerNotice?.onBluetoothOutputRemoved(it.productName.toString())
+                }
                 if (removedDevices.any(::isBluetoothOutput) &&
                     !player.isPlaying &&
                     player.mediaItemCount > 0 &&
@@ -169,6 +174,13 @@ class MusicPlaybackService : MediaLibraryService() {
             }
 
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                addedDevices.firstOrNull(::isBluetoothOutput)?.let {
+                    // The phone may pause for a moment while it swaps devices, so a pause in the
+                    // last few seconds still counts as playing.
+                    val playing = player.playWhenReady ||
+                        SystemClock.elapsedRealtime() - lastPauseElapsedRealtime < BLUETOOTH_RESUME_WINDOW_MS
+                    speakerNotice?.onBluetoothOutputAdded(it.productName.toString(), playing)
+                }
                 if (resumeOnBluetoothReconnect && addedDevices.any(::isBluetoothOutput)) {
                     resumeOnBluetoothReconnect = false
                     Log.d(TAG, "Bluetooth output reconnected - resuming playback")

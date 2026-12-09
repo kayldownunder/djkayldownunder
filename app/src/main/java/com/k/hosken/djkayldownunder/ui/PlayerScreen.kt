@@ -469,6 +469,7 @@ fun PlayerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    PlayingOnButton(modifier = Modifier.padding(top = 4.dp))
                 }
 
                 HorizontalDivider(
