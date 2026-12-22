@@ -59,9 +59,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // "Random Shuffle All Albums" mode: the full library its random queue is drawn from.
     private var shuffleAllPool: List<Playlist> = emptyList()
 
-    // The album opened while that mode was on, so turning the mode off can go back to it even
-    // if it isn't a library folder (e.g. a custom playlist).
-    private var openedDuringShuffleAll: Playlist? = null
+    // Every album, whatever the mode: what an opened album carries on into (see albumTail).
+    private var library: List<Playlist> = emptyList()
+
+    // The last album opened, so it can be found again even if it isn't a library folder
+    // (e.g. a custom playlist).
+    private var openedPlaylist: Playlist? = null
 
     private val playbackStateRepository = PlaybackStateRepository(application)
     private val skipListRepository = SkipListRepository(application)
@@ -114,7 +117,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 // folders (shuffle-all), not just the folder active when playback started.
                 val folderUriStr = mediaItem?.mediaId?.takeIf { it.isNotBlank() }
                 Log.d(TAG, "onMediaItemTransition index=$index track=${track?.displayName} reason=$reason")
+                val leftFolder = currentFolderUri
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && leftFolder != null &&
+                    folderUriStr != null && folderUriStr != leftFolder
+                ) {
+                    // That album played to its end: it starts from the top next time, not from
+                    // the last seconds of its last song.
+                    playbackStateRepository.save(leftFolder, "", 0L)
+                }
                 currentFolderUri = folderUriStr ?: currentFolderUri
+                showAlbumOf(folderUriStr)
                 _uiState.value = _uiState.value.copy(
                     currentTrack = track,
                     currentIndex = index,
@@ -206,6 +218,47 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             durationMs = c.duration.coerceAtLeast(0),
             isShuffleEnabled = c.shuffleModeEnabled
         )
+        showAlbumOf(folderUriStr)
+    }
+
+    private fun albumFor(folderUriStr: String): Playlist? =
+        openedPlaylist?.takeIf { it.folderUri.toString() == folderUriStr }
+            ?: library.find { it.folderUri.toString() == folderUriStr }
+            ?: shuffleAllPool.find { it.folderUri.toString() == folderUriStr }
+
+    /** Lists the playing song's own album on screen once the music has moved on into it. */
+    private fun showAlbumOf(folderUriStr: String?) {
+        if (folderUriStr == null || _uiState.value.isShuffleAllActive) return
+        if (currentPlaylist?.folderUri?.toString() == folderUriStr) return
+        val album = albumFor(folderUriStr) ?: return
+        currentPlaylist = album
+        _uiState.value = _uiState.value.copy(fullTrackList = album.tracks)
+    }
+
+    private fun playableTracks(playlist: Playlist): List<Pair<Track, String>> {
+        val folderUriStr = playlist.folderUri.toString()
+        return playlist.tracks
+            .filterNot { skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
+            .map { it to folderUriStr }
+    }
+
+    /**
+     * What plays after [playlist]: random songs with "Random shuffle all" on, otherwise the
+     * library's next albums in order, round to the start again. Part of the player's own queue,
+     * so the music carries on and Skip works from the car or lock screen too. A one-song album
+     * used to be the whole queue: it stopped at the end and Skip did nothing (22 Dec).
+     */
+    private fun albumTail(playlist: Playlist): List<Pair<Track, String>> {
+        val own = playlist.tracks.mapTo(HashSet()) { it.uri }
+        if (_uiState.value.isShuffleAllActive) return randomPicks(exclude = own)
+        val at = library.indexOfFirst { it.folderUri == playlist.folderUri }.takeIf { it >= 0 }
+            ?: library.indexOfLast { album -> album.tracks.any { it.uri in own } }
+        val following = library.drop(at + 1) + library.take(at.coerceAtLeast(0))
+        return following.asSequence()
+            .flatMap { playableTracks(it) }
+            .filterNot { it.first.uri in own }
+            .take(SHUFFLE_ALL_QUEUE_SIZE)
+            .toList()
     }
 
     /**
@@ -253,23 +306,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun playPlaylist(playlist: Playlist, forceRestart: Boolean = false, startTrackUri: String? = null) {
         currentPlaylist = playlist
+        openedPlaylist = playlist
         val folderUriStr = playlist.folderUri.toString()
         currentFolderUri = folderUriStr
 
         val effectiveTracks = playlist.tracks.filterNot {
             skipListRepository.isSkipped(folderUriStr, it.uri.toString())
         }
-        // With "Random shuffle all" on, random songs follow the opened album. A one-song album
-        // used to be the whole queue, so Skip had nothing to go to (22 Dec).
-        val randomTail = if (_uiState.value.isShuffleAllActive && effectiveTracks.isNotEmpty()) {
-            randomPicks(exclude = effectiveTracks.mapTo(HashSet()) { it.uri })
-        } else emptyList()
-        if (randomTail.isNotEmpty()) {
-            // Null means "mixed queue" to restoreQueueForCurrentTrack.
-            currentPlaylist = null
-            openedDuringShuffleAll = playlist
-        }
-        currentQueue = effectiveTracks + randomTail.map { it.first }
+        val tail = if (effectiveTracks.isEmpty()) emptyList() else albumTail(playlist)
+        val mixed = _uiState.value.isShuffleAllActive && tail.isNotEmpty()
+        // Null means "mixed queue" to restoreQueueForCurrentTrack.
+        if (mixed) currentPlaylist = null
+        currentQueue = effectiveTracks + tail.map { it.first }
 
         var startIndex = 0
         var startPositionMs = 0L
@@ -278,7 +326,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val idx = effectiveTracks.indexOfFirst { it.uri.toString() == startTrackUri }
             if (idx >= 0) startIndex = idx
             Log.d(TAG, "playPlaylist explicit startTrackUri=$startTrackUri -> index=$idx")
-        } else if (!forceRestart) {
+        } else if (!forceRestart && effectiveTracks.size > 1) { // a single always starts from the top
             val resume = playbackStateRepository.load(folderUriStr)
             Log.d(TAG, "playPlaylist folder=$folderUriStr loaded resume=$resume")
             resume?.let {
@@ -292,7 +340,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val mediaItems = effectiveTracks.map { mediaItemFor(it, folderUriStr) } +
-            randomTail.map { (track, folder) -> mediaItemFor(track, folder) }
+            tail.map { (track, folder) -> mediaItemFor(track, folder) }
         Log.d(TAG, "setMediaItems count=${mediaItems.size} startIndex=$startIndex startPositionMs=$startPositionMs controllerNull=${controller == null}")
         controller?.apply {
             setMediaItems(mediaItems, startIndex, startPositionMs)
@@ -317,7 +365,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.value = _uiState.value.copy(
             queue = currentQueue,
             // Same list as the queue when it's mixed, so tapping a row plays that row.
-            fullTrackList = if (randomTail.isEmpty()) playlist.tracks else currentQueue,
+            fullTrackList = if (mixed) currentQueue else playlist.tracks,
             currentIndex = startIndex,
             currentPlaylistFolderUri = folderUriStr
         )
@@ -393,6 +441,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * available after a ViewModel/media-controller recreation.
      */
     fun restoreShuffleAllPool(playlists: List<Playlist>) {
+        library = playlists
+        showAlbumOf(currentFolderUri)
         if (!_uiState.value.isShuffleAllActive || playlists.isEmpty()) return
 
         shuffleAllPool = playlists
@@ -415,36 +465,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (currentPlaylist != null) return
         val current = _uiState.value.currentTrack ?: return
         val folderUriStr = currentFolderUri ?: return
-        val playlist = shuffleAllPool.find { it.folderUri.toString() == folderUriStr }
-            ?: openedDuringShuffleAll?.takeIf { it.folderUri.toString() == folderUriStr }
-            ?: return
+        val playlist = albumFor(folderUriStr) ?: return
 
         currentPlaylist = playlist
         val effectiveTracks = playlist.tracks.filterNot {
             skipListRepository.isSkipped(folderUriStr, it.uri.toString())
         }
-        currentQueue = effectiveTracks
+        val tail = albumTail(playlist)
+        currentQueue = effectiveTracks + tail.map { it.first }
         val startIndex = effectiveTracks.indexOfFirst { it.uri == current.uri }.coerceAtLeast(0)
         val startPositionMs = controller?.currentPosition?.coerceAtLeast(0) ?: 0L
 
-        val mediaItems = effectiveTracks.map { track ->
-            MediaItem.Builder()
-                .setUri(track.uri)
-                .setMediaId(folderUriStr)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(track.displayName)
-                        .build()
-                )
-                .build()
-        }
+        val mediaItems = effectiveTracks.map { mediaItemFor(it, folderUriStr) } +
+            tail.map { (track, folder) -> mediaItemFor(track, folder) }
         controller?.apply {
             setMediaItems(mediaItems, startIndex, startPositionMs)
             prepare()
             play()
         }
         _uiState.value = _uiState.value.copy(
-            queue = effectiveTracks,
+            queue = currentQueue,
             fullTrackList = playlist.tracks,
             currentIndex = startIndex,
             currentPlaylistFolderUri = folderUriStr
@@ -508,12 +548,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Every library song (with its folder) that isn't marked to be skipped. */
-    private fun shuffleAllSongs(): List<Pair<Track, String>> = shuffleAllPool.flatMap { playlist ->
-        val folderUriStr = playlist.folderUri.toString()
-        playlist.tracks
-            .filterNot { skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
-            .map { it to folderUriStr }
-    }
+    private fun shuffleAllSongs(): List<Pair<Track, String>> = shuffleAllPool.flatMap { playableTracks(it) }
 
     private fun randomPicks(
         exclude: Set<Uri>,

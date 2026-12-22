@@ -15,11 +15,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.LibraryParams
@@ -113,6 +115,20 @@ class MusicPlaybackService : MediaLibraryService() {
         var consecutiveErrors = 0
         var lastPauseElapsedRealtime = 0L
         var resumeOnBluetoothReconnect = false
+        // The songs the shuffle order was last made for: setting an order reports a queue change
+        // itself, which must not make another one.
+        var shuffledQueue: List<MediaItem>? = null
+        fun shuffleWithinAlbums() {
+            if (!player.shuffleModeEnabled || player.mediaItemCount == 0) {
+                shuffledQueue = null
+                return
+            }
+            val queue = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
+            if (queue == shuffledQueue) return
+            shuffledQueue = queue
+            val order = albumShuffleOrder(queue.map { it.mediaId }, player.currentMediaItemIndex)
+            player.setShuffleOrder(DefaultShuffleOrder(order, System.nanoTime()))
+        }
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(
@@ -137,6 +153,10 @@ class MusicPlaybackService : MediaLibraryService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) consecutiveErrors = 0
             }
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) = shuffleWithinAlbums()
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = shuffleWithinAlbums()
 
             // The app has no repeat button, but Bluetooth head units (the Ford Ranger, 22 Oct 2026)
             // can set repeat-one through the media session. It then stuck on one song until the
