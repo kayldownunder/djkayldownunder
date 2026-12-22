@@ -48,6 +48,23 @@ val SUPPORTED_AUDIO_EXTENSIONS = setOf(
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma"
 )
 
+/** Playlist files that come bundled with albums: lists of songs, not songs. */
+private val PLAYLIST_FILE_EXTENSIONS = setOf("m3u", "m3u8", "pls", "cue", "xspf", "asx", "wpl", "mpd", "ism")
+
+/**
+ * Whether a file is a playable song. Playlist files report an "audio/..." type too
+ * (audio/x-mpegurl), so they used to be listed as songs. The player can't load an .m3u8 and
+ * throws away the WHOLE list it's in, so one in a new album stopped "Random shuffle all" and
+ * repeated the same song over and over (22 Dec).
+ */
+fun isSongFile(name: String?, mimeType: String?): Boolean {
+    val ext = name?.substringAfterLast('.', "")?.trim()?.lowercase().orEmpty()
+    if (ext in PLAYLIST_FILE_EXTENSIONS) return false
+    val mime = mimeType?.lowercase().orEmpty()
+    if ("mpegurl" in mime || "scpls" in mime) return false
+    return mime.startsWith(SUPPORTED_AUDIO_MIME_PREFIX) || ext in SUPPORTED_AUDIO_EXTENSIONS
+}
+
 /**
  * Shared folder name (directly under the user's chosen music root) for everything the app
  * itself persists about the library: the metadata JSON cache (see MetadataStore) and any

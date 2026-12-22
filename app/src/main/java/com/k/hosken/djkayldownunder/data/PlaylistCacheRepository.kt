@@ -37,13 +37,13 @@ class PlaylistCacheRepository(context: Context) {
                     sizeBytes = t.optLong("sizeBytes", 0L),
                     mimeType = t.optString("mimeType").ifBlank { null }
                 )
-            }
+            }.filter { isSongFile(it.fileName, it.mimeType) } // lists saved before 22 Dec hold playlist files
             Playlist(
                 folderUri = Uri.parse(obj.getString("folderUri")),
                 name = obj.getString("name"),
                 tracks = tracks
             )
-        }
+        }.filter { it.tracks.isNotEmpty() }
     }.onFailure {
         Log.w(TAG, "Failed reading playlist cache", it)
     }.getOrDefault(emptyList())

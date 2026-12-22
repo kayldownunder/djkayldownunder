@@ -208,14 +208,7 @@ class MusicFolderRepository(private val context: Context) {
         return name != null && HIDDEN_LIBRARY_FOLDER_NAMES.any { it.equals(name, ignoreCase = true) }
     }
 
-    private fun isAudioFile(file: DocumentFile): Boolean {
-        val mime = file.type
-        if (mime != null && mime.startsWith(SUPPORTED_AUDIO_MIME_PREFIX)) return true
-
-        val name = file.name ?: return false
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in SUPPORTED_AUDIO_EXTENSIONS
-    }
+    private fun isAudioFile(file: DocumentFile): Boolean = isSongFile(file.name, file.type)
 
     /**
      * Sweeps the entire music tree for image files sitting alongside audio files - the

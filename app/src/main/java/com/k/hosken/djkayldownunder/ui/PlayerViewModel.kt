@@ -2,6 +2,7 @@ package com.k.hosken.djkayldownunder.ui
 
 import android.app.Application
 import android.content.ComponentName
+import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
@@ -57,6 +58,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // "Random Shuffle All Albums" mode: the full library its random queue is drawn from.
     private var shuffleAllPool: List<Playlist> = emptyList()
+
+    // The album opened while that mode was on, so turning the mode off can go back to it even
+    // if it isn't a library folder (e.g. a custom playlist).
+    private var openedDuringShuffleAll: Playlist? = null
 
     private val playbackStateRepository = PlaybackStateRepository(application)
     private val skipListRepository = SkipListRepository(application)
@@ -254,7 +259,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val effectiveTracks = playlist.tracks.filterNot {
             skipListRepository.isSkipped(folderUriStr, it.uri.toString())
         }
-        currentQueue = effectiveTracks
+        // With "Random shuffle all" on, random songs follow the opened album. A one-song album
+        // used to be the whole queue, so Skip had nothing to go to (22 Dec).
+        val randomTail = if (_uiState.value.isShuffleAllActive && effectiveTracks.isNotEmpty()) {
+            randomPicks(exclude = effectiveTracks.mapTo(HashSet()) { it.uri })
+        } else emptyList()
+        if (randomTail.isNotEmpty()) {
+            // Null means "mixed queue" to restoreQueueForCurrentTrack.
+            currentPlaylist = null
+            openedDuringShuffleAll = playlist
+        }
+        currentQueue = effectiveTracks + randomTail.map { it.first }
 
         var startIndex = 0
         var startPositionMs = 0L
@@ -276,17 +291,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        val mediaItems = effectiveTracks.map { track ->
-            MediaItem.Builder()
-                .setUri(track.uri)
-                .setMediaId(folderUriStr)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(track.displayName)
-                        .build()
-                )
-                .build()
-        }
+        val mediaItems = effectiveTracks.map { mediaItemFor(it, folderUriStr) } +
+            randomTail.map { (track, folder) -> mediaItemFor(track, folder) }
         Log.d(TAG, "setMediaItems count=${mediaItems.size} startIndex=$startIndex startPositionMs=$startPositionMs controllerNull=${controller == null}")
         controller?.apply {
             setMediaItems(mediaItems, startIndex, startPositionMs)
@@ -309,8 +315,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             })
         }
         _uiState.value = _uiState.value.copy(
-            queue = effectiveTracks,
-            fullTrackList = playlist.tracks,
+            queue = currentQueue,
+            // Same list as the queue when it's mixed, so tapping a row plays that row.
+            fullTrackList = if (randomTail.isEmpty()) playlist.tracks else currentQueue,
             currentIndex = startIndex,
             currentPlaylistFolderUri = folderUriStr
         )
@@ -408,7 +415,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (currentPlaylist != null) return
         val current = _uiState.value.currentTrack ?: return
         val folderUriStr = currentFolderUri ?: return
-        val playlist = shuffleAllPool.find { it.folderUri.toString() == folderUriStr } ?: return
+        val playlist = shuffleAllPool.find { it.folderUri.toString() == folderUriStr }
+            ?: openedDuringShuffleAll?.takeIf { it.folderUri.toString() == folderUriStr }
+            ?: return
 
         currentPlaylist = playlist
         val effectiveTracks = playlist.tracks.filterNot {
@@ -456,23 +465,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * [keepCurrent] keeps the track that is playing now at the front, without interrupting it.
      */
     private fun loadShuffleAllQueue(keepCurrent: Boolean) {
-        val pool = shuffleAllPool.flatMap { playlist ->
-            val folderUriStr = playlist.folderUri.toString()
-            playlist.tracks
-                .filterNot { skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
-                .map { it to folderUriStr }
-        }
+        val pool = shuffleAllSongs()
         if (pool.isEmpty()) return
         PlaybackLog.log("APP shuffle all: loading a random list (library ${pool.size} songs, keepCurrent=$keepCurrent)")
 
         val current = _uiState.value.currentTrack
         val c = controller
         val keep = keepCurrent && current != null && c != null && c.mediaItemCount > 0
-        val picks = pool
-            .filterNot { it.first.uri == current?.uri }
-            .shuffled()
-            .take(SHUFFLE_ALL_QUEUE_SIZE)
-            .ifEmpty { pool }
+        val picks = randomPicks(exclude = setOfNotNull(current?.uri), pool = pool).ifEmpty { pool }
 
         currentPlaylist = null
         if (keep) {
@@ -506,6 +506,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             currentPlaylistFolderUri = currentFolderUri
         )
     }
+
+    /** Every library song (with its folder) that isn't marked to be skipped. */
+    private fun shuffleAllSongs(): List<Pair<Track, String>> = shuffleAllPool.flatMap { playlist ->
+        val folderUriStr = playlist.folderUri.toString()
+        playlist.tracks
+            .filterNot { skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
+            .map { it to folderUriStr }
+    }
+
+    private fun randomPicks(
+        exclude: Set<Uri>,
+        pool: List<Pair<Track, String>> = shuffleAllSongs()
+    ): List<Pair<Track, String>> =
+        pool.filterNot { it.first.uri in exclude }.shuffled().take(SHUFFLE_ALL_QUEUE_SIZE)
 
     private fun mediaItemFor(track: Track, folderUriStr: String): MediaItem =
         MediaItem.Builder()
