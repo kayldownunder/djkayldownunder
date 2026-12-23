@@ -24,9 +24,14 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.DjKaylDownUnder">
+        <!-- singleTop: reopening the app shows the page Kayl left, never a second copy that
+             starts at the top of the library (23 Dec). configChanges: turning the phone, or
+             coming back from the lock screen, no longer rebuilds the page. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
             android:label="@string/app_name"
             android:theme="@style/Theme.DjKaylDownUnder"
             android:windowSoftInputMode="adjustResize">
