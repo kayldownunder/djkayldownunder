@@ -159,6 +159,23 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    /**
+     * A song was deleted from Now Playing: drop it from the library at once, then re-scan.
+     * It used to stay listed until the app next started, so its album still tried to play it
+     * (23 Dec).
+     */
+    fun onTrackDeleted(trackUri: Uri) {
+        repository.invalidateFolderCache()
+        (_state.value as? LibraryState.Loaded)?.let { loaded ->
+            _state.value = LibraryState.Loaded(
+                loaded.playlists
+                    .map { p -> if (p.tracks.any { it.uri == trackUri }) p.copy(tracks = p.tracks.filterNot { it.uri == trackUri }) else p }
+                    .filter { it.tracks.isNotEmpty() }
+            )
+        }
+        repository.getSavedRootFolder()?.let { loadPlaylists(it) }
+    }
+
     private fun loadPlaylists(rootUri: Uri) {
         // Don't clobber an already-Loaded state (e.g. the cached list restored in init) with
         // Loading - that would just flash shortcuts like "Random Shuffle All Albums" off again

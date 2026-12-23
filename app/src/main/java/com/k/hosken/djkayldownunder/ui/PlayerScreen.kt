@@ -348,7 +348,7 @@ fun PlayerScreen(
                 DeleteConfirmationDialog(
                     onConfirm = {
                         showDeleteDialog = false
-                        viewModel.deleteCurrentTrack()
+                        viewModel.deleteCurrentTrack()?.let { libraryViewModel.onTrackDeleted(it) }
                     },
                     onDismiss = { showDeleteDialog = false }
                 )

@@ -66,6 +66,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // (e.g. a custom playlist).
     private var openedPlaylist: Playlist? = null
 
+    // Songs deleted since the app started. A list made before the delete can still hold them.
+    private val deletedUris = HashSet<Uri>()
+
     private val playbackStateRepository = PlaybackStateRepository(application)
     private val skipListRepository = SkipListRepository(application)
 
@@ -118,11 +121,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val folderUriStr = mediaItem?.mediaId?.takeIf { it.isNotBlank() }
                 Log.d(TAG, "onMediaItemTransition index=$index track=${track?.displayName} reason=$reason")
                 val leftFolder = currentFolderUri
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && leftFolder != null &&
-                    folderUriStr != null && folderUriStr != leftFolder
-                ) {
-                    // That album played to its end: it starts from the top next time, not from
-                    // the last seconds of its last song.
+                val movedOn = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && index > _uiState.value.currentIndex)
+                if (movedOn && leftFolder != null && folderUriStr != null && folderUriStr != leftFolder) {
+                    // That album was played or skipped through to its end: it starts from the top
+                    // next time. Starting on its last song made the first Skip leave the album.
                     playbackStateRepository.save(leftFolder, "", 0L)
                 }
                 currentFolderUri = folderUriStr ?: currentFolderUri
@@ -222,9 +225,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun albumFor(folderUriStr: String): Playlist? =
-        openedPlaylist?.takeIf { it.folderUri.toString() == folderUriStr }
+        (openedPlaylist?.takeIf { it.folderUri.toString() == folderUriStr }
             ?: library.find { it.folderUri.toString() == folderUriStr }
-            ?: shuffleAllPool.find { it.folderUri.toString() == folderUriStr }
+            ?: shuffleAllPool.find { it.folderUri.toString() == folderUriStr })?.withoutDeleted()
+
+    private fun Playlist.withoutDeleted(): Playlist =
+        if (tracks.none { it.uri in deletedUris }) this else copy(tracks = tracks.filterNot { it.uri in deletedUris })
 
     /** Lists the playing song's own album on screen once the music has moved on into it. */
     private fun showAlbumOf(folderUriStr: String?) {
@@ -238,7 +244,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun playableTracks(playlist: Playlist): List<Pair<Track, String>> {
         val folderUriStr = playlist.folderUri.toString()
         return playlist.tracks
-            .filterNot { skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
+            .filterNot { it.uri in deletedUris || skipListRepository.isSkipped(folderUriStr, it.uri.toString()) }
             .map { it to folderUriStr }
     }
 
@@ -304,7 +310,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * tracks. If this playlist was played before, resumes from the last remembered track
      * and position - unless forceRestart is true or startTrackUri overrides it.
      */
-    fun playPlaylist(playlist: Playlist, forceRestart: Boolean = false, startTrackUri: String? = null) {
+    fun playPlaylist(chosen: Playlist, forceRestart: Boolean = false, startTrackUri: String? = null) {
+        val playlist = chosen.withoutDeleted()
         currentPlaylist = playlist
         openedPlaylist = playlist
         val folderUriStr = playlist.folderUri.toString()
@@ -332,7 +339,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             resume?.let {
                 val idx = effectiveTracks.indexOfFirst { t -> t.uri.toString() == it.trackUri }
                 Log.d(TAG, "resume track match index=$idx (looking for ${it.trackUri})")
-                if (idx >= 0) {
+                // A remembered song whose file is gone fails to play and is skipped straight
+                // away; when it was the album's last, that threw every opening of the album into
+                // the next one (Shawn Mendes, 23 Dec). Start from the top instead.
+                if (idx >= 0 && fileExists(effectiveTracks[idx].uri)) {
                     startIndex = idx
                     startPositionMs = it.positionMs
                 }
@@ -370,6 +380,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             currentPlaylistFolderUri = folderUriStr
         )
     }
+
+    private fun fileExists(uri: Uri): Boolean =
+        runCatching { DocumentFile.fromSingleUri(getApplication(), uri)?.exists() == true }.getOrDefault(false)
 
     /**
      * Toggles Media3's built-in shuffle mode, which randomizes only the playback order
@@ -616,15 +629,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * Permanently deletes the currently playing file from device storage and removes it from
      * both the playable queue and the displayed track list. Playback continues with whichever
      * track now occupies the deleted track's position in the queue, or stops cleanly if the
-     * deleted track was the last one remaining.
+     * deleted track was the last one remaining. Returns the deleted song's Uri so the library
+     * can drop it too, or null if nothing was deleted.
      */
-    fun deleteCurrentTrack() {
-        val trackToDelete = _uiState.value.currentTrack ?: return
+    fun deleteCurrentTrack(): Uri? {
+        val trackToDelete = _uiState.value.currentTrack ?: return null
         val deletedIndex = currentQueue.indexOfFirst { it.uri == trackToDelete.uri }
-        if (deletedIndex < 0) return
+        if (deletedIndex < 0) return null
 
         val context = getApplication<Application>()
         DocumentFile.fromSingleUri(context, trackToDelete.uri)?.delete()
+        deletedUris += trackToDelete.uri
 
         currentQueue = currentQueue.filterNot { it.uri == trackToDelete.uri }
         currentPlaylist = currentPlaylist?.let { playlist ->
@@ -659,6 +674,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 durationMs = 0L
             )
         }
+        return trackToDelete.uri
     }
 
     fun setVolume(volume: Float) {
