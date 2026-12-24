@@ -6,6 +6,8 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
+    <!-- Where the metadata pictures are on THIS phone; on another one those places mean nothing (24 Dec). -->
+    <exclude domain="sharedpref" path="djkayl_metadata_pictures.xml" />
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

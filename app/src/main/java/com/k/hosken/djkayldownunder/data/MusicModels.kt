@@ -66,13 +66,15 @@ fun isSongFile(name: String?, mimeType: String?): Boolean {
 }
 
 /**
- * Shared folder name (directly under the user's chosen music root) for everything the app
- * itself persists about the library: the metadata JSON cache (see MetadataStore) and any
- * album-art images swept out of individual album folders (see
- * MusicFolderRepository.consolidateArtworkImages) - one place instead of one picture per
- * album folder cluttering a photo gallery app's view of the music library.
+ * Folder (directly under the user's chosen music root) for the metadata JSON cache (see
+ * MetadataStore). Pictures don't go here any more: they're all in the phone's Pictures, in
+ * [METADATA_PICTURES_FOLDER_NAME] (24 Dec).
  */
 const val METADATA_FOLDER_NAME = "MetaData"
 
 /** Fallback check by extension for image files, since some providers report generic mime types. */
 val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+
+fun isPictureFile(name: String?, mimeType: String?): Boolean =
+    mimeType?.startsWith("image/") == true ||
+        name?.substringAfterLast('.', "")?.lowercase() in IMAGE_EXTENSIONS

@@ -2,6 +2,7 @@ package com.k.hosken.djkayldownunder.ui
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.k.hosken.djkayldownunder.data.FolderBrowseItem
@@ -9,6 +10,7 @@ import com.k.hosken.djkayldownunder.data.MetadataStore
 import com.k.hosken.djkayldownunder.data.MusicFolderRepository
 import com.k.hosken.djkayldownunder.data.Playlist
 import com.k.hosken.djkayldownunder.data.PlaylistCacheRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +39,11 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
     // level-by-level rather than working from the flattened list above.
     private val _rootUri = MutableStateFlow<Uri?>(null)
     val rootUri: StateFlow<Uri?> = _rootUri.asStateFlow()
+
+    // Goes up whenever covers have just been put away, so folder tiles look for theirs again
+    // rather than showing an empty square where the picture used to be.
+    private val _coversMoved = MutableStateFlow(0)
+    val coversMoved: StateFlow<Int> = _coversMoved.asStateFlow()
 
     init {
         // If the user already picked a folder in a previous session, load it automatically.
@@ -97,13 +104,20 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
-     * Sweeps every album folder for stray cover-art image files and moves them into the
-     * single shared MetaData folder - see MusicFolderRepository.consolidateArtworkImages.
-     * Returns how many images were moved, or null if no root folder is chosen yet.
+     * Moves every picture in the music folder into the single shared pictures folder - see
+     * MetadataPictureRepository.moveCovers. Covers are already moved after each scan (see
+     * loadPlaylists); this one, asked for in Settings, also takes pictures that don't look
+     * like covers. Returns how many were moved, or null if no root folder is chosen yet.
      */
     suspend fun consolidateArtworkImages(): Int? {
         val root = _rootUri.value ?: return null
-        return repository.consolidateArtworkImages(root)
+        return moveCovers(root, everyPicture = true)
+    }
+
+    private suspend fun moveCovers(rootUri: Uri, everyPicture: Boolean): Int {
+        val moved = repository.moveCoversToPictures(rootUri, everyPicture)
+        if (moved > 0) _coversMoved.value++
+        return moved
     }
 
     /**
@@ -117,8 +131,7 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
 
     /** Existing collage thumbnail for a branching folder, if one's already been generated. */
     suspend fun findCollageThumbnail(folderUri: Uri): Uri? {
-        val root = _rootUri.value ?: return null
-        return repository.findCollageThumbnail(root, folderUri)
+        return repository.findCollageThumbnail(folderUri)
     }
 
     /**
@@ -191,6 +204,16 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
                 withContext(Dispatchers.IO) { playlistCache.save(playlists) }
             } catch (e: Exception) {
                 _state.value = LibraryState.Error(e.message ?: "Couldn't scan music folder")
+                return@launch
+            }
+            // After the songs are on screen, never before: putting covers away must not hold
+            // the library up, and a problem with a picture is no reason to show an error.
+            try {
+                moveCovers(rootUri, everyPicture = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MusicLibrary", "Couldn't put the album covers away", e)
             }
         }
     }

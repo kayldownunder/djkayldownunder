@@ -16,6 +16,7 @@
 .DS_Store
 /build
 /captures
+/.phone-data-*/
 .externalNativeBuild
 .cxx
 local.properties

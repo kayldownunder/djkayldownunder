@@ -102,6 +102,22 @@ root for the whole app:
 - Batch fetch (`fetchMetadataForAllPlaylists`) runs strictly sequentially across playlists/tracks on
   purpose, to avoid hammering the free MusicBrainz API.
 
+### Metadata pictures (`data/MetadataPictureRepository.kt`, since v1.8, 24 Dec 2026)
+
+- Every metadata picture - album covers that came with the songs, and the collages the app makes for
+  artist folders - lives in ONE folder: `Pictures/DJKaylDownUnder metadata` on the phone, whichever
+  music folder is chosen. Kayl asked for this; don't put pictures back inside the music folder.
+- `MusicLibraryViewModel.loadPlaylists` moves loose covers there after every library scan.
+  `isAlbumArt` decides what counts as a cover, so other people's photos in a music folder are left
+  alone; Settings > Consolidate Album Art also takes the rest. Hidden folders (Android's
+  `.thumbnails`) and `background` (the wallpapers) are never touched.
+- The app adds the pictures through MediaStore, which needs no permission, and can only read back
+  the ones it added itself. `djkayl_metadata_pictures` (SharedPreferences) remembers which picture
+  came from which folder, so folder tiles still find their cover. After a reinstall the old pictures
+  stay in the folder but the app can't read them any more; tiles fall back to the art inside the songs.
+- Android 9 and older can't do that, so there the folder is made inside the music folder.
+- `MetaData` in the music folder now only holds `track_metadata.json`.
+
 ### Other per-feature repositories
 
 All follow the same pattern — a plain class taking `Context`, backed by either a dedicated

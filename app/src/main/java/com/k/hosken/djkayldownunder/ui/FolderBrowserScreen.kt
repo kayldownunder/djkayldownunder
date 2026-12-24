@@ -267,7 +267,8 @@ private fun SubFolderGridCard(
     var fallbackBitmap by remember(item.uri) {
         mutableStateOf<ImageBitmap?>(FolderFallbackArtCache.get(item.uri.toString()))
     }
-    LaunchedEffect(item.uri) {
+    val coversMoved by libraryViewModel.coversMoved.collectAsState()
+    LaunchedEffect(item.uri, coversMoved) {
         customCoverUri = libraryViewModel.findFolderCoverImage(item.uri)
         collageUri = libraryViewModel.findCollageThumbnail(item.uri)
         if (customCoverUri == null && collageUri == null && fallbackBitmap == null) {
@@ -448,7 +449,8 @@ private fun SubFolderListRow(
     var fallbackBitmap by remember(item.uri) {
         mutableStateOf<ImageBitmap?>(FolderFallbackArtCache.get(item.uri.toString()))
     }
-    LaunchedEffect(item.uri) {
+    val coversMoved by libraryViewModel.coversMoved.collectAsState()
+    LaunchedEffect(item.uri, coversMoved) {
         customCoverUri = libraryViewModel.findFolderCoverImage(item.uri)
         collageUri = libraryViewModel.findCollageThumbnail(item.uri)
         if (customCoverUri == null && collageUri == null && fallbackBitmap == null) {

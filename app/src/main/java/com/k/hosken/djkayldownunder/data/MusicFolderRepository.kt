@@ -38,6 +38,7 @@ sealed class FolderBrowseItem {
 class MusicFolderRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("djkayl_prefs", Context.MODE_PRIVATE)
+    private val pictures = MetadataPictureRepository(context)
 
     // SAF's listFiles() is a ContentProvider round-trip per folder, so repeatedly
     // re-browsing the same folder (e.g. navigating back and forth) would otherwise redo
@@ -182,11 +183,13 @@ class MusicFolderRepository(private val context: Context) {
      * Permanently deletes a folder and everything inside it (files and nested subfolders,
      * any depth) from device storage. Children are deleted individually before their
      * parent, since not every SAF provider supports removing a non-empty directory in a
-     * single call. Returns true only if the folder itself was successfully removed.
+     * single call. The covers that were moved out of it go too, as they did when they were
+     * still inside it. Returns true only if the folder itself was successfully removed.
      */
     suspend fun deleteFolderRecursively(folderUri: Uri): Boolean = withContext(Dispatchers.IO) {
         val folder = DocumentFile.fromTreeUri(context, folderUri)
         val deleted = folder?.let { deleteRecursive(it) } ?: false
+        if (deleted) pictures.deletePicturesOf(folderUri, collageFileName(folderUri))
         invalidateFolderCache()
         deleted
     }
@@ -210,109 +213,34 @@ class MusicFolderRepository(private val context: Context) {
 
     private fun isAudioFile(file: DocumentFile): Boolean = isSongFile(file.name, file.type)
 
-    /**
-     * Sweeps the entire music tree for image files sitting alongside audio files - the
-     * "cover.jpg"/"folder.jpg" that commonly comes bundled with a downloaded album - and
-     * moves every one of them into the single shared [METADATA_FOLDER_NAME] folder under
-     * the root, so a photo gallery app scanning the whole library doesn't see one picture
-     * per album folder. Same-named images from different albums are disambiguated by
-     * prefixing the album folder's own name. Returns how many images were moved.
-     */
-    suspend fun consolidateArtworkImages(rootUri: Uri): Int = withContext(Dispatchers.IO) {
-        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return@withContext 0
-        if (!root.isDirectory) return@withContext 0
+    /** Puts the album covers lying about in the music folder away - see [MetadataPictureRepository.moveCovers]. */
+    suspend fun moveCoversToPictures(rootUri: Uri, everyPicture: Boolean): Int =
+        pictures.moveCovers(rootUri, everyPicture)
 
-        val metadataFolder = root.findFile(METADATA_FOLDER_NAME)?.takeIf { it.isDirectory }
-            ?: root.createDirectory(METADATA_FOLDER_NAME)
-            ?: return@withContext 0
-
-        var moved = 0
-        sweepImagesInto(root, metadataFolder) { moved++ }
-        invalidateFolderCache()
-        moved
-    }
-
-    private fun sweepImagesInto(folder: DocumentFile, metadataFolder: DocumentFile, onMoved: () -> Unit) {
-        // Never sweep the destination itself, or the background-picker's own image
-        // folder - those are user-chosen wallpaper images, not stray album art.
-        if (folder.uri == metadataFolder.uri) return
-        if (folder.name?.equals(BACKGROUND_FOLDER_NAME, ignoreCase = true) == true) return
-
-        val children = folder.listFiles()
-        children.filter { it.isFile && isImageFile(it) }.forEach { image ->
-            if (moveImageInto(image, metadataFolder, folder.name ?: "folder")) onMoved()
-        }
-        children.filter { it.isDirectory }.forEach { sub -> sweepImagesInto(sub, metadataFolder, onMoved) }
-    }
-
-    /** Copies [image] into [destFolder] under a collision-free name, then deletes the original. */
-    private fun moveImageInto(image: DocumentFile, destFolder: DocumentFile, parentFolderName: String): Boolean {
-        val originalName = image.name ?: "image"
-        val safeParent = parentFolderName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "folder" }
-        val dot = originalName.lastIndexOf('.')
-        val base = if (dot > 0) originalName.substring(0, dot) else originalName
-        val ext = if (dot > 0) originalName.substring(dot) else ""
-
-        var targetName = "${safeParent}_$originalName"
-        var suffix = 1
-        while (destFolder.findFile(targetName) != null) {
-            targetName = "${safeParent}_${base}_$suffix$ext"
-            suffix++
-        }
-
-        val newFile = destFolder.createFile(image.type ?: "image/*", targetName) ?: return false
-        val copied = runCatching {
-            context.contentResolver.openInputStream(image.uri)?.use { input ->
-                context.contentResolver.openOutputStream(newFile.uri)?.use { output ->
-                    input.copyTo(output)
-                }
-            } != null
-        }.getOrDefault(false)
-
-        return if (copied) {
-            image.delete()
-            true
-        } else {
-            newFile.delete()
-            false
-        }
-    }
-
-    private fun isImageFile(file: DocumentFile): Boolean {
-        val mime = file.type
-        if (mime != null && mime.startsWith("image/")) return true
-
-        val name = file.name ?: return false
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in IMAGE_EXTENSIONS
-    }
+    private fun isImageFile(file: DocumentFile): Boolean = isPictureFile(file.name, file.type)
 
     /**
      * Returns a previously-generated collage thumbnail for a branching folder (see
      * [generateCollageThumbnail]) without doing any of the work to build one, so browsing
      * the Library can show whatever's already cached without a rescan. Null if none has
-     * been generated yet, or no root/MetaData folder exists.
+     * been generated yet.
      */
-    suspend fun findCollageThumbnail(rootUri: Uri, folderUri: Uri): Uri? = withContext(Dispatchers.IO) {
-        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return@withContext null
-        val metadataFolder = root.findFile(METADATA_FOLDER_NAME)?.takeIf { it.isDirectory } ?: return@withContext null
-        metadataFolder.findFile(collageFileName(folderUri))?.uri
+    suspend fun findCollageThumbnail(folderUri: Uri): Uri? = withContext(Dispatchers.IO) {
+        pictures.findCollage(collageFileName(folderUri))
     }
 
     /**
      * Builds (or rebuilds) a thumbnail for a branching folder - one that contains other
      * album subfolders rather than tracks directly (e.g. an artist folder holding several
      * album subfolders, like "AC/DC") - by compositing up to 4 of its subfolders' own cover
-     * art into a single square collage image, and saves it into the shared MetaData folder
-     * the same way [consolidateArtworkImages] already treats stray album art: generated
-     * images live and persist there rather than being recomputed every time or scattered
-     * across the library. Source art comes only from tracks' embedded artwork (no network
-     * fetch), so this works offline and doesn't depend on online metadata having been
-     * fetched first. Returns the saved collage's Uri, or null if no source art could be
-     * found anywhere inside, or there's no root folder to save into.
+     * art into a single square collage image, and saves it into the shared pictures folder
+     * (see [MetadataPictureRepository]) alongside the album covers, rather than recomputing it
+     * every time or scattering it across the library. Source art comes only from tracks'
+     * embedded artwork (no network fetch), so this works offline and doesn't depend on online
+     * metadata having been fetched first. Returns the saved collage's Uri, or null if no
+     * source art could be found anywhere inside, or it couldn't be saved.
      */
     suspend fun generateCollageThumbnail(rootUri: Uri, folderUri: Uri): Uri? = withContext(Dispatchers.IO) {
-        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return@withContext null
         val folder = DocumentFile.fromTreeUri(context, folderUri) ?: return@withContext null
 
         val sourceImages = mutableListOf<ByteArray>()
@@ -326,20 +254,9 @@ class MusicFolderRepository(private val context: Context) {
         if (sourceImages.isEmpty()) return@withContext null
 
         val collage = composeCollage(sourceImages) ?: return@withContext null
-        val metadataFolder = root.findFile(METADATA_FOLDER_NAME)?.takeIf { it.isDirectory }
-            ?: root.createDirectory(METADATA_FOLDER_NAME)
-            ?: return@withContext null
-
-        val name = collageFileName(folderUri)
-        metadataFolder.findFile(name)?.delete()
-        val file = metadataFolder.createFile("image/jpeg", name)
-        val saved = file != null && runCatching {
-            context.contentResolver.openOutputStream(file.uri)?.use { out ->
-                collage.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            } != null
-        }.getOrDefault(false)
+        val saved = pictures.saveCollage(rootUri, collageFileName(folderUri), collage)
         collage.recycle()
-        if (saved) file?.uri else null
+        saved
     }
 
     /**
@@ -348,7 +265,8 @@ class MusicFolderRepository(private val context: Context) {
      * subfolders) - this lets a user override the auto-generated collage (see
      * [generateCollageThumbnail]) just by adding a picture to that folder, no explicit
      * "set cover" action needed. Only looks at the folder's own direct children, not any
-     * nested subfolders. Returns the first image found (alphabetically), or null if none.
+     * nested subfolders. Returns the first image found (alphabetically); once the picture has
+     * been put away with the others, the one that came from this folder. Null if neither.
      */
     suspend fun findFolderCoverImage(folderUri: Uri): Uri? = withContext(Dispatchers.IO) {
         val folder = DocumentFile.fromTreeUri(context, folderUri) ?: return@withContext null
@@ -357,6 +275,7 @@ class MusicFolderRepository(private val context: Context) {
             .filter { it.isFile && isImageFile(it) }
             .minByOrNull { it.name?.lowercase() ?: "" }
             ?.uri
+            ?: pictures.findCover(folderUri)
     }
 
     /**
@@ -376,12 +295,10 @@ class MusicFolderRepository(private val context: Context) {
             .filter { it.isDirectory }
             .minByOrNull { it.name?.lowercase() ?: "" } ?: return@withContext null
 
-        val customCover = firstSubfolder.listFiles()
-            .filter { it.isFile && isImageFile(it) }
-            .minByOrNull { it.name?.lowercase() ?: "" }
+        val customCover = findFolderCoverImage(firstSubfolder.uri)
         val customCoverBytes = customCover?.let { image ->
             runCatching {
-                context.contentResolver.openInputStream(image.uri)?.use { it.readBytes() }
+                context.contentResolver.openInputStream(image)?.use { it.readBytes() }
             }.getOrNull()
         }
 
@@ -462,7 +379,3 @@ private const val COLLAGE_SIZE_PX = 480
 // Folder names that never represent real artist/album content and should be filtered out
 // of Library browsing and Search/Skip Review scans wherever they turn up in the tree.
 private val HIDDEN_LIBRARY_FOLDER_NAMES = setOf("settings")
-
-// Must match BackgroundImageRepository's own folder name - kept as a local constant here
-// rather than a cross-file reference, since it's only needed for this one skip check.
-private const val BACKGROUND_FOLDER_NAME = "background"

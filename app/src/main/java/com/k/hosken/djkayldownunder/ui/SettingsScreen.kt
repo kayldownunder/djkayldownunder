@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.k.hosken.djkayldownunder.data.BackgroundTarget
+import com.k.hosken.djkayldownunder.data.METADATA_PICTURES_FOLDER_NAME
 import com.k.hosken.djkayldownunder.ui.theme.SettingsTypography
 import kotlinx.coroutines.launch
 
@@ -95,9 +96,9 @@ fun SettingsScreen(
             isConsolidatingArtwork = false
             consolidateResult = when {
                 moved == null -> "Choose a music folder first."
-                moved == 0 -> "No stray album art found."
-                moved == 1 -> "Moved 1 image into MetaData."
-                else -> "Moved $moved images into MetaData."
+                moved == 0 -> "All album art is already in $METADATA_PICTURES_FOLDER_NAME."
+                moved == 1 -> "Moved 1 picture into $METADATA_PICTURES_FOLDER_NAME."
+                else -> "Moved $moved pictures into $METADATA_PICTURES_FOLDER_NAME."
             }
         }
     }

@@ -43,7 +43,9 @@ or server operated by the developer.
   to MusicBrainz, the Cover Art Archive, Apple iTunes Search, and Deezer to find matching
   metadata/artwork. No data is sent to a developer-controlled server. Recheck each selected
   answer in Play Console against the final build and the linked privacy policy. The app uses the
-  Storage Access Framework, so it does not request broad audio-library access.
+  Storage Access Framework, so it does not request broad audio-library access. Since version 1.8 it
+  also keeps album covers in its own folder, `Pictures/DJKaylDownUnder metadata`, without asking for
+  access to other pictures; the published privacy policy doesn't mention that folder yet.
 
 ## Reviewer instructions
 
