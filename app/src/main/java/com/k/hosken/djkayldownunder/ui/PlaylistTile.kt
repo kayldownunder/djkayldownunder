@@ -200,6 +200,7 @@ fun PlaylistGridCard(
 
     if (showDeleteDialog) {
         DeleteConfirmationDialog(
+            question = DeleteQuestion.of(playlist),
             onConfirm = {
                 showDeleteDialog = false
                 onDelete?.invoke()
@@ -286,6 +287,7 @@ fun PlaylistRow(
 
     if (showDeleteDialog) {
         DeleteConfirmationDialog(
+            question = DeleteQuestion.of(playlist),
             onConfirm = {
                 showDeleteDialog = false
                 onDelete?.invoke()

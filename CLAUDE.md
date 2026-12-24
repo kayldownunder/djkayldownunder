@@ -71,6 +71,11 @@ root for the whole app:
     Library tab's level-by-level `FolderBrowserScreen`.
   - Audio detection (`isAudioFile`) checks mime type first, falling back to extension
     (`SUPPORTED_AUDIO_EXTENSIONS` in `MusicModels.kt`) since some providers report generic mime types.
+- Deleting: the red bin on an album tile goes through `MusicFolderRepository.deleteAlbum`, never straight
+  to `deleteFolderRecursively`. A `Playlist`'s `folderUri` isn't always its own: loose songs in the music
+  folder, or singles next to an artist's albums, carry the address of the folder they share
+  (`hasFolderToItself` is false), and deleting that took every album in it until v1.9 (24 Dec 2026). The
+  music folder itself is never deleted, and `DeleteQuestion` has to say exactly what will go.
 
 ### Playback (`playback/MusicPlaybackService.kt`, `ui/PlayerViewModel.kt`)
 

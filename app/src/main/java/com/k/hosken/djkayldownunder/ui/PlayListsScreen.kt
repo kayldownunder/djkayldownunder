@@ -43,16 +43,16 @@ fun PlayListsScreen(
     // The single playlist currently being deleted, if any - disables its row/card and
     // shows a spinner instead of the trash icon, matching the Library screen's own
     // delete affordance. Custom (hand-built) playlists delete instantly since there's no
-    // real folder to remove; folder-backed playlists go through the same recursive
-    // on-disk delete the Library screen uses.
+    // real folder to remove; folder-backed playlists go through the same on-disk delete the
+    // Library screen uses.
     var deletingUri by remember { mutableStateOf<Uri?>(null) }
     fun deletePlaylistItem(playlist: Playlist) {
         deletingUri = playlist.folderUri
-        if (playlist.folderUri.scheme == "custom") {
+        if (playlist.isCustom) {
             playlist.folderUri.lastPathSegment?.let { customPlaylistViewModel.delete(it) }
             deletingUri = null
         } else {
-            libraryViewModel.deleteFolder(playlist.folderUri) { deletingUri = null }
+            libraryViewModel.deleteAlbum(playlist) { deletingUri = null }
         }
     }
 

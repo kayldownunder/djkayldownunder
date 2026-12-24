@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -88,13 +89,13 @@ class MusicFolderRepository(private val context: Context) {
 
     private fun collectPlaylistsRecursive(folder: DocumentFile, out: MutableList<Playlist>) {
         val children = folder.listFiles()
-        val subfolders = children.filter { it.isDirectory && !isHiddenFolderName(it.name) }
+        val folders = children.filter { it.isDirectory }
         val audioFiles = children.filter { it.isFile && isAudioFile(it) }
 
         if (audioFiles.isNotEmpty()) {
-            out.add(buildPlaylist(folder, audioFiles))
+            out.add(buildPlaylist(folder, audioFiles, foldersBeside = folders))
         }
-        subfolders.forEach { collectPlaylistsRecursive(it, out) }
+        folders.filterNot { isHiddenFolderName(it.name) }.forEach { collectPlaylistsRecursive(it, out) }
     }
 
     /**
@@ -114,9 +115,10 @@ class MusicFolderRepository(private val context: Context) {
         if (!folder.isDirectory) return@withContext emptyList()
 
         val children = folder.listFiles()
+        val folders = children.filter { it.isDirectory }
 
-        val subfolderItems = children
-            .filter { it.isDirectory && !isHiddenFolderName(it.name) }
+        val subfolderItems = folders
+            .filterNot { isHiddenFolderName(it.name) }
             .mapNotNull { sub ->
                 val subChildren = sub.listFiles()
                 val hasSubfolders = subChildren.any { it.isDirectory }
@@ -126,7 +128,7 @@ class MusicFolderRepository(private val context: Context) {
                 } else {
                     val audioFiles = subChildren.filter { it.isFile && isAudioFile(it) }
                     if (audioFiles.isEmpty()) null // empty folder, nothing to show
-                    else FolderBrowseItem.LeafPlaylist(buildPlaylist(sub, audioFiles))
+                    else FolderBrowseItem.LeafPlaylist(buildPlaylist(sub, audioFiles, foldersBeside = emptyList()))
                 }
             }
 
@@ -137,13 +139,17 @@ class MusicFolderRepository(private val context: Context) {
         val ownTracksItem = if (directAudioFiles.isEmpty()) {
             emptyList()
         } else {
-            listOf(FolderBrowseItem.LeafPlaylist(buildPlaylist(folder, directAudioFiles)))
+            listOf(FolderBrowseItem.LeafPlaylist(buildPlaylist(folder, directAudioFiles, foldersBeside = folders)))
         }
 
         (subfolderItems + ownTracksItem).sortedBy { it.sortName.lowercase() }
     }
 
-    private fun buildPlaylist(folder: DocumentFile, audioFiles: List<DocumentFile>): Playlist {
+    private fun buildPlaylist(
+        folder: DocumentFile,
+        audioFiles: List<DocumentFile>,
+        foldersBeside: List<DocumentFile>
+    ): Playlist {
         val tracks = audioFiles
             .mapNotNull { file ->
                 val name = file.name ?: return@mapNotNull null
@@ -160,9 +166,14 @@ class MusicFolderRepository(private val context: Context) {
         return Playlist(
             folderUri = folder.uri,
             name = folder.name ?: "Untitled Playlist",
-            tracks = tracks
+            tracks = tracks,
+            hasFolderToItself = foldersBeside.isEmpty() && !isMusicFolder(folder)
         )
     }
+
+    /** The folder chosen in Settings, which everything else is inside. */
+    private fun isMusicFolder(folder: DocumentFile): Boolean =
+        DocumentsContract.getDocumentId(folder.uri) == DocumentsContract.getTreeDocumentId(folder.uri)
 
     /**
      * Resolves any folder - leaf or branching, any depth - into a single playable Playlist
@@ -184,15 +195,48 @@ class MusicFolderRepository(private val context: Context) {
      * any depth) from device storage. Children are deleted individually before their
      * parent, since not every SAF provider supports removing a non-empty directory in a
      * single call. The covers that were moved out of it go too, as they did when they were
-     * still inside it. Returns true only if the folder itself was successfully removed.
+     * still inside it. Returns true only if the folder itself was successfully removed; the
+     * chosen music folder never is, whatever asks for it. For an album tile, use [deleteAlbum].
      */
     suspend fun deleteFolderRecursively(folderUri: Uri): Boolean = withContext(Dispatchers.IO) {
         val folder = DocumentFile.fromTreeUri(context, folderUri)
-        val deleted = folder?.let { deleteRecursive(it) } ?: false
+        val deleted = folder != null && !isMusicFolder(folder) && deleteRecursive(folder)
         if (deleted) pictures.deletePicturesOf(folderUri, collageFileName(folderUri))
         invalidateFolderCache()
         deleted
     }
+
+    /**
+     * Permanently deletes what one album tile stands for: the folder, if the album has it to
+     * itself, or else only the songs. Loose songs carry the address of the folder they share -
+     * for the ones in the music folder, that is the music folder - and their red bin used to
+     * delete it, with every album inside (24 Dec). The folder is looked at again here, in case
+     * albums were put in it since the last scan.
+     */
+    suspend fun deleteAlbum(album: Playlist) {
+        withContext(Dispatchers.IO) {
+            if (album.hasFolderToItself && holdsNoFolders(album.folderUri)) {
+                deleteFolderRecursively(album.folderUri)
+            } else {
+                album.tracks.forEach { DocumentFile.fromSingleUri(context, it.uri)?.delete() }
+            }
+        }
+        invalidateFolderCache()
+    }
+
+    /** Whether there are no folders in this one. If the phone can't list it just now, the answer is no. */
+    private fun holdsNoFolders(folderUri: Uri): Boolean = runCatching {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+            folderUri, DocumentsContract.getDocumentId(folderUri)
+        )
+        val columns = arrayOf(DocumentsContract.Document.COLUMN_MIME_TYPE)
+        checkNotNull(context.contentResolver.query(children, columns, null, null, null)).use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.getString(0) == DocumentsContract.Document.MIME_TYPE_DIR) return false
+            }
+        }
+        true
+    }.getOrDefault(false)
 
     private fun deleteRecursive(file: DocumentFile): Boolean {
         if (file.isDirectory) {

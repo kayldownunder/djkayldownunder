@@ -41,7 +41,8 @@ class PlaylistCacheRepository(context: Context) {
             Playlist(
                 folderUri = Uri.parse(obj.getString("folderUri")),
                 name = obj.getString("name"),
-                tracks = tracks
+                tracks = tracks,
+                hasFolderToItself = obj.optBoolean("hasFolderToItself") // not in lists saved before 24 Dec
             )
         }.filter { it.tracks.isNotEmpty() }
     }.onFailure {
@@ -68,6 +69,7 @@ class PlaylistCacheRepository(context: Context) {
                     JSONObject().apply {
                         put("folderUri", playlist.folderUri.toString())
                         put("name", playlist.name)
+                        put("hasFolderToItself", playlist.hasFolderToItself)
                         put("tracks", tracksArr)
                     }
                 )

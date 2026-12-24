@@ -83,12 +83,19 @@ fun FolderBrowserScreen(
         items = libraryViewModel.listFolderLevel(folderUri)
     }
 
+    fun onDeleted() {
+        deletingUri = null
+        refreshTick++
+    }
+
     fun deleteFolderItem(uri: Uri) {
         deletingUri = uri
-        libraryViewModel.deleteFolder(uri) {
-            deletingUri = null
-            refreshTick++
-        }
+        libraryViewModel.deleteFolder(uri) { onDeleted() }
+    }
+
+    fun deleteAlbumItem(album: Playlist) {
+        deletingUri = album.folderUri
+        libraryViewModel.deleteAlbum(album) { onDeleted() }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -154,7 +161,7 @@ fun FolderBrowserScreen(
                                 favoritesViewModel = favoritesViewModel,
                                 onClick = { onPlayLeaf(item.playlist) },
                                 isDeleting = deletingUri == item.playlist.folderUri,
-                                onDelete = { deleteFolderItem(item.playlist.folderUri) },
+                                onDelete = { deleteAlbumItem(item.playlist) },
                                 showFavorite = false
                             )
                         }
@@ -189,7 +196,7 @@ fun FolderBrowserScreen(
                                 compact = isCompact,
                                 onClick = { onPlayLeaf(item.playlist) },
                                 isDeleting = deletingUri == item.playlist.folderUri,
-                                onDelete = { deleteFolderItem(item.playlist.folderUri) },
+                                onDelete = { deleteAlbumItem(item.playlist) },
                                 showFavorite = false
                             )
                         }
@@ -413,6 +420,7 @@ private fun SubFolderGridCard(
 
     if (showDeleteDialog) {
         DeleteConfirmationDialog(
+            question = DeleteQuestion.folder(item.name),
             onConfirm = {
                 showDeleteDialog = false
                 onDelete()
@@ -553,6 +561,7 @@ private fun SubFolderListRow(
 
     if (showDeleteDialog) {
         DeleteConfirmationDialog(
+            question = DeleteQuestion.folder(item.name),
             onConfirm = {
                 showDeleteDialog = false
                 onDelete()

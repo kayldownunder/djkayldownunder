@@ -164,9 +164,16 @@ class MusicLibraryViewModel(application: Application) : AndroidViewModel(applica
      * deleted content immediately. [onComplete] fires once the whole operation is done,
      * so the calling screen can clear its own loading state and re-render.
      */
-    fun deleteFolder(folderUri: Uri, onComplete: () -> Unit = {}) {
+    fun deleteFolder(folderUri: Uri, onComplete: () -> Unit = {}) =
+        deleteAndRescan(onComplete) { repository.deleteFolderRecursively(folderUri) }
+
+    /** The same for an album tile, which may stand for loose songs only - see MusicFolderRepository.deleteAlbum. */
+    fun deleteAlbum(album: Playlist, onComplete: () -> Unit = {}) =
+        deleteAndRescan(onComplete) { repository.deleteAlbum(album) }
+
+    private fun deleteAndRescan(onComplete: () -> Unit, delete: suspend () -> Unit) {
         viewModelScope.launch {
-            repository.deleteFolderRecursively(folderUri)
+            delete()
             repository.getSavedRootFolder()?.let { loadPlaylists(it) }
             onComplete()
         }

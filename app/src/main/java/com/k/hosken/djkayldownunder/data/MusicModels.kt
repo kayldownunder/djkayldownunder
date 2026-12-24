@@ -15,13 +15,22 @@ data class Track(
 
 /**
  * A playlist = one subfolder directly inside the chosen root music directory.
+ *
+ * [hasFolderToItself] is false when the songs share their folder with other folders: loose ones
+ * in the music folder itself, or singles next to an artist's albums. [folderUri] is then that
+ * shared folder, and deleting it would take every album in it (see
+ * MusicFolderRepository.deleteAlbum). Anything that can't tell leaves it false, the safe answer.
  */
 data class Playlist(
     val folderUri: Uri,
     val name: String,
-    val tracks: List<Track>
+    val tracks: List<Track>,
+    val hasFolderToItself: Boolean = false
 ) {
     val trackCount: Int get() = tracks.size
+
+    /** Put together by hand in the app (see CustomPlaylistViewModel), so there is no folder behind it. */
+    val isCustom: Boolean get() = folderUri.scheme == "custom"
 }
 
 /**
